@@ -3,25 +3,54 @@
 @tailwind utilities;
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+  --paper: #F5F5F1;
+  --ink: #191917;
+  --hairline: #E6E5DF;
+  --accent: #21557E;
 }
 
 body {
-  color: var(--foreground);
-  background: var(--background);
-  font-family: Arial, Helvetica, sans-serif;
+  background: var(--paper);
+  color: var(--ink);
+  /* tabular figures so mono numbers and codes align like an instrument readout */
+  font-feature-settings: 'tnum' 1, 'cv05' 1;
+}
+
+/* Mono numerals helper */
+.tnum { font-variant-numeric: tabular-nums; }
+
+@layer utilities {
+  .text-balance { text-wrap: balance; }
+}
+
+/* ── Calm entrance animations (narrated screens) ──────────────────────────── */
+@keyframes pgesco-fade-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+@keyframes pgesco-rise-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@keyframes pgesco-grow-bar {
+  from { transform: scaleX(0); }
+  to   { transform: scaleX(1); }
 }
 
 @layer utilities {
-  .text-balance {
-    text-wrap: balance;
-  }
+  .animate-fade-in { animation: pgesco-fade-in 0.4s ease-out both; }
+  .animate-rise-in { animation: pgesco-rise-in 0.45s cubic-bezier(0.22, 1, 0.36, 1) both; }
+  .animate-grow-bar { transform-origin: left; animation: pgesco-grow-bar 0.7s cubic-bezier(0.22, 1, 0.36, 1) both; }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-in,
+  .animate-rise-in,
+  .animate-grow-bar { animation: none; }
+}
+
+/* Refined scrollbar */
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-track { background: #F0EFEA; }
+::-webkit-scrollbar-thumb { background: #D6D5CC; border-radius: 0; border: 2px solid #F0EFEA; }
+::-webkit-scrollbar-thumb:hover { background: #BFBEB4; }
