@@ -82,6 +82,25 @@ export interface Revision {
   dataSheetFile: StoredFileRef;
   result: MultiAgentReviewResult;
   createdAt: string;
+  /**
+   * Human engineer override of the AI's status code. The AI `result` is NEVER
+   * mutated — this layers a manual decision on top, with the reason recorded so a
+   * later reviewer always knows WHY a document was accepted/rejected against (or
+   * regardless of) the AI verdict. Absent ⇒ the AI's status code stands.
+   */
+  override?: StatusOverride;
+}
+
+/** A manual override of a revision's AI-assigned status code, with an audit trail. */
+export interface StatusOverride {
+  /** The engineer's chosen status code (1–4). */
+  status_code: string;
+  /** Mandatory written justification for overriding the AI. */
+  reason: string;
+  /** ISO timestamp of when the override was made. */
+  overridden_at: string;
+  /** Snapshot of the AI's status code at the moment of override (the audit baseline). */
+  original_status_code: string;
 }
 
 // ─── Agent 1: Standards Agent ─────────────────────────────────────
@@ -134,6 +153,10 @@ export interface SpecAgentResult {
   agent: 'Specification Compliance Agent';
   contributed: boolean;
   no_contribution_reason?: string;
+  /** False when the selected equipment type doesn't match the spec/data sheet content. */
+  equipment_type_matches?: boolean;
+  /** What the data sheet/spec are actually for (when it differs from the selected type). */
+  detected_equipment_type?: string;
   spec_document_identified: string;
   findings: SpecFinding[];
   spec_summary: string;
@@ -161,11 +184,31 @@ export interface PastExperienceAgentResult {
 // ─── Senior Engineer synthesis ────────────────────────────────────
 export interface FormalComment {
   comment_number: number;
+  /** Coarse review layer (drives colour + specialist routing). */
   category: 'Completeness' | 'Procedural' | 'Technical';
+  /**
+   * PGESCO comment-sheet grouping bucket — e.g. "Scope", "Exclusion/Clarification",
+   * "Material List", "Design Data", "Tests & Inspections", "Documentation",
+   * "General". Used to group the comments under section headings like the real sheet.
+   * Optional for back-compat with previously-stored reviews.
+   */
+  section?: string;
   severity: 'Critical' | 'Major' | 'Minor';
   location: string;
+  /**
+   * Governing spec item or standard clause this comment is tied to — e.g.
+   * "Spec 10084A-9-3PS-EBB3-00001, Item 1.2.4" or "IEEE C37.23, §6.3.4". ONLY
+   * set when the clause actually appears in the provided spec / is a real
+   * standard clause; never fabricated. Optional.
+   */
+  reference?: string;
+  /** Terse engineer comment — one short sentence in the engineer's voice. */
   comment_text: string;
-  action_required: string;
+  /**
+   * What the vendor must do. Usually redundant with the (already imperative)
+   * comment_text, so it is optional — kept for back-compat and the PDF export.
+   */
+  action_required?: string;
 }
 
 export interface AgentContribution {
@@ -199,6 +242,9 @@ export interface SeniorEngineerResult {
     contract_number: string;
   };
   executive_summary: string;
+  /** Set by the route (not the model) when the selected equipment type doesn't match
+   *  the uploaded spec/data sheet — surfaced as a "check the equipment type" banner. */
+  equipment_notice?: string;
   agents_contributed: AgentContribution[];
   formal_comments: FormalComment[];
   /** Present only when this revision was compared against a previous one. */

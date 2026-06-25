@@ -51,7 +51,7 @@ function buildAgentReports(formal_comments: FormalComment[], statuses: AgentStat
       label: c.location,
       severity: c.severity,
       text: c.comment_text,
-      detail: c.action_required,
+      detail: c.reference ?? c.action_required,
     }));
     const domain = AGENT_DOMAIN[s.name] ?? 'the submittal';
     const summary = !s.contributed
@@ -151,16 +151,24 @@ function fileRef(idSeed: string, name: string): StoredFileRef {
 
 function genericComments(equipmentType: string): SeedComment[] {
   return [
-    {
-      category: 'Procedural', severity: 'Major', location: 'Cover sheet',
-      comment_text: `The vendor cover sheet does not follow the PGESCO standard format for the ${equipmentType} submittal.`,
-      action_required: 'Resubmit using the PGESCO standard cover sheet format.',
-    },
-    {
-      category: 'Technical', severity: 'Minor', location: 'Data sheet, sheet 2 of 3',
-      comment_text: 'A guaranteed technical value is stated with a tolerance band of plus or minus 5 percent.',
-      action_required: 'State guaranteed values as absolute figures with no tolerance variation.',
-    },
+    { category: 'Procedural', section: 'General', severity: 'Major', location: 'Cover sheet',
+      comment_text: `Use the PGESCO standard cover sheet; the vendor cover sheet for the ${equipmentType} submittal is not acceptable.` },
+    { category: 'Technical', section: 'Design Data', severity: 'Minor', location: 'Guaranteed data',
+      comment_text: 'Remove the ±5% tolerance band; state all guaranteed values as firm figures.' },
+    { category: 'Technical', section: 'Design Data', severity: 'Minor', location: 'Ratings',
+      comment_text: 'Confirm the equipment ratings meet the project specification requirements.' },
+    { category: 'Completeness', section: 'Documentation', severity: 'Major', location: 'Supporting documents',
+      comment_text: 'Provide the type-test certificates and the general arrangement drawing.' },
+  ];
+}
+
+// A Code 3 (Rejected) review must carry a genuine Critical defect — a submitted
+// value that violates a hard limit — to be consistent with the status-code rule.
+function criticalComments(equipmentType: string): SeedComment[] {
+  return [
+    { category: 'Technical', section: 'Design Data', severity: 'Critical', location: 'Rated capacity',
+      comment_text: `The submitted ${equipmentType} rating is below the specified minimum; the equipment as offered cannot meet the project duty.` },
+    ...genericComments(equipmentType),
   ];
 }
 
@@ -181,7 +189,7 @@ export interface SubmittalSeed {
 export function makeSubmittal(seed: SubmittalSeed): Submittal {
   const revisions: Revision[] = seed.revisionStatuses.map((code, i) => {
     const revisionLabel = `Rev ${i}`;
-    const comments = code === '1' ? [] : genericComments(seed.equipmentType);
+    const comments = code === '1' ? [] : code === '3' ? criticalComments(seed.equipmentType) : genericComments(seed.equipmentType);
     const result = makeReviewResult({
       statusCode: code,
       equipmentType: seed.equipmentType,
@@ -226,15 +234,18 @@ function heroSubmittal(projectName: string, contractNumber: string): Submittal {
     statusCode: '2', equipmentType, vendor, documentNumber, revisionLabel: 'Rev 0',
     projectName, contractNumber, date: '2016-07-07',
     comments: [
-      { category: 'Procedural', severity: 'Major', location: 'Cover sheet',
-        comment_text: 'The submittal uses the vendor cover sheet instead of the PGESCO standard format.',
-        action_required: 'Resubmit on the PGESCO standard cover sheet.' },
-      { category: 'Completeness', severity: 'Major', location: 'Main Bus Duct section',
-        comment_text: 'Technical data for the Main Bus Duct is not provided.',
-        action_required: 'Provide complete technical data for all bus duct configurations.' },
-      { category: 'Technical', severity: 'Major', location: 'Sheet 3 of 3',
-        comment_text: 'A variation tolerance of plus or minus 5 percent is stated on guaranteed temperature and loss values.',
-        action_required: 'State guaranteed values as absolute figures with no tolerance.' },
+      { category: 'Procedural', section: 'General', severity: 'Major', location: 'Cover sheet',
+        comment_text: 'Use the PGESCO standard cover sheet; the proprietary vendor cover sheet is not acceptable.' },
+      { category: 'Completeness', section: 'Material List', severity: 'Major', location: 'Main Bus Duct data',
+        reference: 'Appendix B1', comment_text: 'Provide complete technical data for the Main Bus Duct; it is not included.' },
+      { category: 'Technical', section: 'Design Data', severity: 'Major', location: 'Guaranteed data, sheet 3 of 3',
+        comment_text: 'Remove the ±5% variation tolerance; state guaranteed temperatures and losses as firm maxima.' },
+      { category: 'Technical', section: 'Design Data', severity: 'Minor', location: 'Losses at rated load',
+        reference: 'Appendix B1, Item 1.2.4', comment_text: 'Provide guaranteed losses in kW/m/phase using the illustrated units.' },
+      { category: 'Technical', section: 'Tests & Inspections', severity: 'Minor', location: 'Site testing',
+        reference: 'IEEE C37.23, §6.4.1', comment_text: 'Confirm performing the weather-resistance test at site.' },
+      { category: 'Completeness', section: 'Documentation', severity: 'Major', location: 'Installation drawings',
+        reference: 'Appendix A', comment_text: 'Provide installation layout drawings with interface connections, supports and clearances.' },
     ],
   });
 
@@ -242,9 +253,8 @@ function heroSubmittal(projectName: string, contractNumber: string): Submittal {
     statusCode: '2', equipmentType, vendor, documentNumber, revisionLabel: 'Rev 1',
     projectName, contractNumber, date: '2016-09-12',
     comments: [
-      { category: 'Technical', severity: 'Major', location: 'Enclosure data',
-        comment_text: 'Enclosure thickness introduced in this revision does not meet the specified minimum.',
-        action_required: 'Revise enclosure thickness to meet the specification minimum.' },
+      { category: 'Technical', section: 'Design Data', severity: 'Major', location: 'Enclosure data',
+        comment_text: 'Revise the enclosure thickness; the value introduced in this revision is below the specified minimum.' },
     ],
     revisionComparison: {
       compared_against: 'Rev 0',

@@ -5,7 +5,7 @@ import { getFile, putFile } from './fileStore';
 import { uid } from './storage';
 import { latestRevision } from './equipment';
 import { createSSEDecoder, ReviewStreamEvent } from './sse';
-import { selectFallback } from './demoFallback';
+import { selectFallback, applyFallbackMetadata } from './demoFallback';
 
 export interface RunReviewOutcome {
   revision: Revision;
@@ -137,9 +137,20 @@ export async function runReview(opts: {
       const cached = selectFallback({
         documentNumber: submittal.documentNumber,
         equipmentType: submittal.equipmentType,
+        revisionLabel,
       });
       if (cached) {
-        cached.seniorEngineerResult.document_info.revision = revisionLabel;
+        // Stamp the served safety-net with THIS submittal's real metadata so it can
+        // never display another project's identity (the cached arc is generic).
+        applyFallbackMetadata(cached, {
+          project: project.name,
+          contract_number: project.contractNumber,
+          vendor: submittal.vendor,
+          document_number: submittal.documentNumber,
+          equipment_type: submittal.equipmentType,
+          revision: revisionLabel,
+          date: new Date().toISOString().split('T')[0],
+        });
         return { revision: await buildRevision(cached), fromFallback: true };
       }
     }

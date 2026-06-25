@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import { AgentReport, AgentFinding, AgentMeta, SeniorEngineerResult } from '@/lib/types';
+import { AgentReport, AgentFinding, AgentMeta, SeniorEngineerResult, StatusOverride } from '@/lib/types';
 import StatusPill from './StatusPill';
 import ReviewOutput from './ReviewOutput';
 
@@ -98,10 +98,14 @@ interface ReviewPipelineProps {
   review?: SeniorEngineerResult | null;
   seniorMeta?: AgentMeta;
   reviewProps?: { projectName: string; contractNumber: string; dataSheetName: string; responsibleEngineer?: string };
+  /** Human override of the selected revision's status code, when one exists. */
+  override?: StatusOverride;
+  /** Opens the override modal (history view only). When omitted, no override button. */
+  onOverride?: () => void;
 }
 
 export default function ReviewPipeline({
-  reports, liveAgents, running, progress = 0, phaseLabel, review, seniorMeta, reviewProps,
+  reports, liveAgents, running, progress = 0, phaseLabel, review, seniorMeta, reviewProps, override, onOverride,
 }: ReviewPipelineProps) {
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [seniorOpen, setSeniorOpen] = useState(true);
@@ -119,7 +123,7 @@ export default function ReviewPipeline({
   const seniorDone = !!review;
   const seniorRunning = running && !seniorDone;
   const seniorActive = seniorRunning && !!phaseLabel?.includes('Senior');
-  const code = review?.status_code ?? null;
+  const code = override?.status_code ?? review?.status_code ?? null;
 
   return (
     <div className="bg-panel rounded-lg border border-hairline overflow-hidden">
@@ -231,6 +235,8 @@ export default function ReviewPipeline({
                   contractNumber={reviewProps.contractNumber}
                   dataSheetName={reviewProps.dataSheetName}
                   responsibleEngineer={reviewProps.responsibleEngineer}
+                  override={override}
+                  onOverride={onOverride}
                 />
                 {seniorMeta && metaLong(seniorMeta, 'sonnet-4-6') && (
                   <p className="font-mono text-[10.5px] text-ink-ghost mt-4 text-center tnum">{metaLong(seniorMeta, 'sonnet-4-6')}</p>

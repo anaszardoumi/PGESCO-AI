@@ -7,9 +7,10 @@ import AppShell from '@/components/AppShell';
 import FileUpload from '@/components/FileUpload';
 import StatusPill from '@/components/StatusPill';
 import ReviewPipeline, { AgentLiveState } from '@/components/ReviewPipeline';
-import { Project, Submittal, StoredFileRef, MultiAgentReviewResult, AgentReport } from '@/lib/types';
-import { getProject, saveProject, addRevision, upsertSubmittal, uid } from '@/lib/storage';
-import { latestRevision, nextRevisionLabel, submittalStatusCode } from '@/lib/equipment';
+import OverrideStatusModal from '@/components/OverrideStatusModal';
+import { Project, Submittal, StoredFileRef, MultiAgentReviewResult, AgentReport, StatusOverride } from '@/lib/types';
+import { getProject, saveProject, addRevision, upsertSubmittal, setRevisionOverride, uid } from '@/lib/storage';
+import { latestRevision, nextRevisionLabel, submittalStatusCode, effectiveStatusCode } from '@/lib/equipment';
 import { hasFile, putFile } from '@/lib/fileStore';
 import { runReview } from '@/lib/reviewClient';
 import { HERO_DOCUMENT_NUMBER } from '@/lib/demoFallback';
@@ -59,6 +60,7 @@ export default function SubmittalPage() {
   const [error, setError] = useState<string | null>(null);
   const [selectedRevisionId, setSelectedRevisionId] = useState<string | null>(null);
   const [servedFromCache, setServedFromCache] = useState(false);
+  const [overrideOpen, setOverrideOpen] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const outputRef = useRef<HTMLDivElement>(null);
@@ -109,7 +111,10 @@ export default function SubmittalPage() {
     setLiveReports({});
 
     abortRef.current = new AbortController();
-    const timeout = setTimeout(() => abortRef.current?.abort(), 5 * 60 * 1000);
+    // 10 min: comfortably covers the widened worst-case server budget (vision ~90s +
+    // specialists ~150s + senior ~240s + PDF parse ≈ 500s) so the client never
+    // aborts before the server finishes; a typical run completes in 2-4 min.
+    const timeout = setTimeout(() => abortRef.current?.abort(), 10 * 60 * 1000);
 
     try {
       const outcome = await runReview({
@@ -118,6 +123,9 @@ export default function SubmittalPage() {
         dataSheetFile,
         revisionLabel: nextRevisionLabel(submittal),
         signal: abortRef.current.signal,
+        // Safety-net for the stakeholder demo: if a live review fails/times out,
+        // serve the cached hero result so the screen is never blank. Gated to the
+        // hero document only, so every other equipment shows real live results.
         allowFallback: submittal.documentNumber === HERO_DOCUMENT_NUMBER,
         onEvent: (event) => {
           if (event.type === 'agent_start') {
@@ -144,13 +152,22 @@ export default function SubmittalPage() {
     } catch (err) {
       clearTimeout(timeout);
       if (err instanceof Error && err.name === 'AbortError') {
-        setError('Review timed out after 5 minutes. The documents may be too large or the AI service is slow. Please try again.');
+        setError('The review timed out. The documents may be too large or the AI service is slow. Please try again.');
       } else {
         setError(err instanceof Error ? err.message : 'An unexpected error occurred.');
       }
     } finally {
       setTimeout(() => setIsReviewing(false), 300);
     }
+  }
+
+  // Persist (or clear, when null) the engineer override on the selected revision.
+  function applyOverride(override: StatusOverride | null) {
+    if (!project || !submittal || !selectedRevisionId) return;
+    const updated = setRevisionOverride(project, submittal.id, selectedRevisionId, override);
+    saveProject(updated);
+    setProject(updated);
+    setOverrideOpen(false);
   }
 
   if (notFound) {
@@ -317,7 +334,7 @@ export default function SubmittalPage() {
               ) : (
                 <div className="divide-y divide-line">
                   {[...revisions].reverse().map((r, idx, arr) => {
-                    const code = r.result.seniorEngineerResult.status_code;
+                    const code = effectiveStatusCode(r);
                     const isSel = selectedRevision?.id === r.id;
                     const fnd = r.result.seniorEngineerResult.total_findings;
                     const total = fnd.critical + fnd.major + fnd.minor;
@@ -331,6 +348,7 @@ export default function SubmittalPage() {
                         <p className="text-[11.5px] text-ink-faint">
                           {new Date(r.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })} · {total} finding{total !== 1 ? 's' : ''}
                           {idx === 0 && arr.length > 1 && <span className="ml-1.5 text-accent font-medium">· Latest</span>}
+                          {r.override && <span className="ml-1.5 font-medium" style={{ color: '#8A5E22' }}>· Override</span>}
                         </p>
                       </button>
                     );
@@ -374,10 +392,23 @@ export default function SubmittalPage() {
                 dataSheetName: selectedRevision.dataSheetFile.name,
                 responsibleEngineer: submittal.responsibleEngineer,
               }}
+              override={selectedRevision.override}
+              onOverride={() => setOverrideOpen(true)}
             />
           </div>
         ) : null}
       </div>
+
+      {selectedRevision && (
+        <OverrideStatusModal
+          open={overrideOpen}
+          onClose={() => setOverrideOpen(false)}
+          aiStatusCode={selectedRevision.result.seniorEngineerResult.status_code}
+          currentOverride={selectedRevision.override}
+          onSave={applyOverride}
+          onRevert={() => applyOverride(null)}
+        />
+      )}
     </AppShell>
   );
 }

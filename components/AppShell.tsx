@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import Image from 'next/image';
 import { ReactNode } from 'react';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -104,9 +105,7 @@ export default function AppShell({ active, children, header, sidebarContext }: A
       <aside className="w-64 flex-shrink-0 fixed inset-y-0 left-0 flex flex-col bg-navy z-30">
         {/* Brand */}
         <Link href="/" className="px-5 py-[18px] flex items-center gap-3 border-b border-white/10 hover:bg-white/[0.03] transition-colors">
-          <span className="w-9 h-9 rounded-md border border-white/20 bg-white/[0.05] flex items-center justify-center">
-            <span className="text-white text-[15px] font-semibold leading-none">P</span>
-          </span>
+          <Image src="/logo.png" alt="PGESCo" width={56} height={56} className="w-14 h-14 object-contain flex-shrink-0" />
           <div className="min-w-0">
             <p className="text-white text-[15px] font-semibold tracking-tight leading-none">PGESCO·AI</p>
             <p className="text-[#8A96A0] text-[11px] mt-1.5 leading-none">Submittal Review System</p>
@@ -128,10 +127,10 @@ export default function AppShell({ active, children, header, sidebarContext }: A
           </div>
           <div className="px-4 pb-5 pt-1 flex items-center gap-3">
             <div className="w-9 h-9 rounded-md border border-white/20 bg-white/[0.04] flex items-center justify-center flex-shrink-0">
-              <span className="font-mono text-[12px] text-[#D7E0E7]">MH</span>
+              <span className="font-mono text-[12px] text-[#D7E0E7]">AZ</span>
             </div>
             <div className="min-w-0">
-              <p className="text-[#EAF0F4] text-[13px] font-medium truncate leading-tight">M. Hassan</p>
+              <p className="text-[#EAF0F4] text-[13px] font-medium truncate leading-tight">A. Zardoumi</p>
               <p className="text-[#8A96A0] text-[11px] mt-0.5 truncate leading-tight">Responsible Engineer</p>
             </div>
           </div>

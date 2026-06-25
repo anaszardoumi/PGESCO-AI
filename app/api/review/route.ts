@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import Anthropic from '@anthropic-ai/sdk';
-import { extractTextFromPDF } from '@/lib/pdfParser';
+import { extractPdfPages, assessExtraction, buildExtractionNote, buildTranscriptionNote } from '@/lib/pdfExtraction';
 import {
   STANDARDS_AGENT_SYSTEM_PROMPT, STANDARDS_AGENT_TOOL,
   PGESCO_AGENT_SYSTEM_PROMPT, PGESCO_AGENT_TOOL,
@@ -24,6 +24,7 @@ import {
   PreviousRevisionContext,
 } from '@/lib/types';
 import { encodeSSE, ReviewStreamEvent } from '@/lib/sse';
+import { sanitizeSeniorSeverities } from '@/lib/severity';
 
 interface SubmittalInfo {
   documentNumber: string;
@@ -32,17 +33,42 @@ interface SubmittalInfo {
   revisionLabel: string;
 }
 
-export const maxDuration = 300;
+// Outer ceiling. The TYPED path is specialists(110) + senior(180) = 290 < 300.
+// The SCANNED path adds the vision pass before them (vision 60 + 110 + 180 ≈ 350
+// worst case), so the ceiling is raised to give that exceptional path headroom.
+// (On a local demo maxDuration is advisory; the real limit is the client abort,
+// raised to match in the submittal page.)
+export const maxDuration = 800;
 export const runtime = 'nodejs'; // pdf-parse + the Anthropic SDK need the Node runtime; streaming uses a ReadableStream.
 
-// One timeout budget, layered consistently: each agent call is raced against
-// AGENT_TIMEOUT_MS; the SDK client timeout sits just above it; the route's
-// maxDuration (300s) is the outer ceiling.
-const AGENT_TIMEOUT_MS = 110_000;
-const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY, timeout: 120_000 });
+// Generous, consistent timeout budget so nothing fails mid-demo. Specialists run
+// in parallel; the senior runs after. Worst case: vision(90) + specialists(150
+// parallel) + senior(240) + extraction ≈ 500s — comfortably under maxDuration(800)
+// and the client abort(600s). These ceilings are safety nets; a typical run is
+// 2-4 min. Every call overrides the SDK timeout per-request, so the global below
+// only needs to sit above the largest single call.
+const AGENT_TIMEOUT_MS = 210_000;        // specialists (Haiku). The Spec agent reads the full ~155K MR and is the
+                                         // slow one — it hit the old 150s ceiling. 210s gives it room; still fits
+                                         // specialists(210 parallel) + senior(240) + vision(90) under the 600s client abort.
+const SENIOR_TIMEOUT_MS = 240_000;       // senior synthesis of a large, comprehensive review
+const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY, timeout: 260_000 });
 
 const MODEL = 'claude-sonnet-4-6';     // Senior Engineer synthesis — best reasoning
 const FAST_MODEL = 'claude-haiku-4-5'; // Specialist passes — fast & cheap, run in parallel
+const SENIOR_MAX_TOKENS = 24000;       // generous headroom so even a large comment sheet + full revision
+                                       // comparison never truncates mid-JSON (model max is 64K; the 240s
+                                       // timeout bounds runaway generation well before this cap is reached).
+
+// Vision transcription of scanned/handwritten pages. When a data sheet has pages
+// with no text layer (photographed/handwritten), we send the PDF to a vision pass
+// that reads those pages so the comparison sees their content instead of "missing".
+// Best-effort and fully guarded: any failure (no key, oversize, timeout) returns
+// '' and the pipeline falls back to the safe "submitted but not verifiable" note.
+const VISION_MODEL = FAST_MODEL;          // Haiku 4.5 reads typed + handwritten scans well, fast & cheap
+const VISION_MAX_TOKENS = 16000;          // headroom to transcribe many scanned pages without truncating
+const VISION_TIMEOUT_MS = 90_000;         // room to read a multi-page scanned appendix without timing out
+const VISION_MAX_PDF_BYTES = 20 * 1024 * 1024; // base64 of this stays under the API's 32 MB document limit
+const VISION_MAX_PAGES = 100;                  // the API's per-document page limit
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
 
@@ -63,7 +89,9 @@ function fallbackPGESCOAgent(reason: string): PGESCOAgentResult {
   return { agent: 'PGESCO Knowledge Agent', contributed: false, no_contribution_reason: reason, findings: [], pgesco_summary: '' };
 }
 function fallbackSpecAgent(reason: string): SpecAgentResult {
-  return { agent: 'Specification Compliance Agent', contributed: false, no_contribution_reason: reason, spec_document_identified: '', findings: [], spec_summary: '' };
+  // equipment_type_matches defaults true so an agent *error* never raises a false
+  // "check the equipment type" warning — only a deliberate mismatch verdict does.
+  return { agent: 'Specification Compliance Agent', contributed: false, no_contribution_reason: reason, equipment_type_matches: true, spec_document_identified: '', findings: [], spec_summary: '' };
 }
 function fallbackPastAgent(reason: string): PastExperienceAgentResult {
   return { agent: 'Past Experience Agent', contributed: false, no_contribution_reason: reason, reference_documents: [], findings: [], experience_summary: '' };
@@ -80,27 +108,40 @@ function buildFallbackSeniorEngineer(
   const comments: FormalComment[] = [];
   let n = 1;
 
+  // Keep the section grouping + terse one-liners even on the deterministic
+  // fallback path, so a synthesis failure degrades in the same visual style as a
+  // live review (reference carries the requirement; no verbose action block).
+  // The deterministic aggregator cannot apply the live Senior's VERIFY-BEFORE-YOU-
+  // REJECT gate, so it cannot trust a specialist "Critical" (it may be a misread
+  // or unverifiable value). It therefore DEMOTES every Critical to Major here and
+  // never rejects — under-escalating is safe; a real Code 3 only comes from the
+  // live Senior's reasoning.
+  const capSeverity = (s: 'Critical' | 'Major' | 'Minor'): 'Critical' | 'Major' | 'Minor' => (s === 'Critical' ? 'Major' : s);
   for (const f of standards.findings) {
-    comments.push({ comment_number: n++, category: 'Technical', severity: f.severity, location: f.standard_reference || f.parameter, comment_text: f.comment, action_required: `Comply with ${f.standard_reference}: ${f.standard_requirement}` });
+    comments.push({ comment_number: n++, category: 'Technical', section: 'Tests & Inspections', severity: capSeverity(f.severity), location: f.parameter, reference: f.standard_reference, comment_text: f.comment });
   }
   for (const f of pgesco.findings) {
-    comments.push({ comment_number: n++, category: 'Procedural', severity: f.severity, location: f.parameter, comment_text: f.comment, action_required: f.pgesco_requirement });
+    comments.push({ comment_number: n++, category: 'Procedural', section: 'General', severity: capSeverity(f.severity), location: f.parameter, comment_text: f.comment });
   }
   for (const f of spec.findings) {
-    comments.push({ comment_number: n++, category: 'Technical', severity: f.severity, location: f.parameter, comment_text: f.comment, action_required: `Revise to meet specification requirement: ${f.spec_requirement}` });
+    comments.push({ comment_number: n++, category: 'Technical', section: 'Design Data', severity: capSeverity(f.severity), location: f.parameter, comment_text: f.comment });
   }
-  for (const f of past.findings) {
-    comments.push({ comment_number: n++, category: 'Technical', severity: f.severity, location: f.parameter, comment_text: f.comment, action_required: `Align with previously approved value: ${f.past_approved_value}` });
+  // Only carry Past Experience findings when that agent actually contributed —
+  // when gated off (non-bus-duct equipment) it must not reach the rendered sheet.
+  if (past.contributed) {
+    for (const f of past.findings) {
+      comments.push({ comment_number: n++, category: 'Technical', section: 'Design Data', severity: capSeverity(f.severity), location: f.parameter, comment_text: f.comment });
+    }
   }
 
-  const critical = comments.filter(c => c.severity === 'Critical').length;
+  const critical = 0; // demoted above — the safety net never asserts a Critical
   const major = comments.filter(c => c.severity === 'Major').length;
   const minor = comments.filter(c => c.severity === 'Minor').length;
 
+  // Caps at Code 2: the deterministic fallback never rejects (Code 3).
   let status_code = '1';
   let status_code_text = 'Work May Proceed';
-  if (critical > 0) { status_code = '3'; status_code_text = 'Rejected'; }
-  else if (major > 0 || minor > 0) { status_code = '2'; status_code_text = 'Revise and Resubmit'; }
+  if (major > 0 || minor > 0) { status_code = '2'; status_code_text = 'Revise and Resubmit'; }
 
   return {
     document_info: { equipment_type: submittalInfo?.equipmentType ?? '', vendor: submittalInfo?.vendor ?? '', document_number: submittalInfo?.documentNumber ?? '', revision: submittalInfo?.revisionLabel ?? '', date: new Date().toISOString().split('T')[0], project: projectInfo.projectName, contract_number: projectInfo.contractNumber },
@@ -134,32 +175,41 @@ async function callAgent<T>(
   tool: Anthropic.Tool,
   agentName: string,
   maxTokens = 64000, // headroom so a forced tool call is never truncated mid-JSON
-  model = FAST_MODEL
+  model = FAST_MODEL,
+  timeoutMs = AGENT_TIMEOUT_MS
 ): Promise<AgentCallResult<T>> {
   const startedAt = Date.now();
+  // We STREAM the response rather than awaiting a single non-streaming create().
+  // A forced tool call can produce a large JSON (esp. the Senior synthesis of a
+  // content-rich revision review); a non-streaming request gets abandoned by the
+  // HTTP timeout before that JSON finishes, which truncated the output or tripped
+  // the race. Streaming + finalMessage() lets the model finish, and our own
+  // AbortController bounds the wall clock. The per-request timeout override is
+  // required: the client default (120s) would otherwise abort the Senior's
+  // longer budget early.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    console.log(`[${agentName}] Starting (model: ${model}, maxTokens: ${maxTokens})...`);
-    const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error(`${agentName} timed out after ${AGENT_TIMEOUT_MS / 1000}s`)), AGENT_TIMEOUT_MS)
-    );
-    const message = await Promise.race([
-      client.messages.create({
+    console.log(`[${agentName}] Starting (model: ${model}, maxTokens: ${maxTokens}, timeout: ${timeoutMs / 1000}s)...`);
+    const stream = client.messages.stream(
+      {
         model,
         max_tokens: maxTokens,
         system: systemPrompt,
         tools: [tool],
         tool_choice: { type: 'tool', name: tool.name },
         messages: [{ role: 'user', content: userContent }],
-      }),
-      timeoutPromise,
-    ]);
+      },
+      { signal: controller.signal, timeout: timeoutMs + 15_000 }
+    );
+    const message = await stream.finalMessage();
 
     const u = message.usage;
     // Total prompt tokens = uncached + cache-read + cache-write (all real input work).
     const tokensIn = u ? (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) : 0;
     const tokensOut = u?.output_tokens ?? 0;
     if (u) {
-      console.log(`[${agentName}] usage: in=${u.input_tokens} cache_read=${u.cache_read_input_tokens ?? 0} cache_write=${u.cache_creation_input_tokens ?? 0} out=${u.output_tokens}`);
+      console.log(`[${agentName}] usage: in=${u.input_tokens} cache_read=${u.cache_read_input_tokens ?? 0} cache_write=${u.cache_creation_input_tokens ?? 0} out=${u.output_tokens} stop=${message.stop_reason}`);
     }
 
     const toolUse = message.content.find(
@@ -169,11 +219,65 @@ async function callAgent<T>(
       console.error(`[${agentName}] No tool_use block in response (stop_reason: ${message.stop_reason})`);
       return { data: null, durationMs: Date.now() - startedAt, tokensIn, tokensOut };
     }
+    if (message.stop_reason === 'max_tokens') {
+      // Output hit the cap — the tool JSON is likely truncated. Treat as a failure
+      // so the caller falls back rather than persisting a half-built review.
+      console.error(`[${agentName}] Hit max_tokens (${maxTokens}); tool JSON truncated — discarding`);
+      return { data: null, durationMs: Date.now() - startedAt, tokensIn, tokensOut };
+    }
     console.log(`[${agentName}] SUCCESS`);
     return { data: toolUse.input as T, durationMs: Date.now() - startedAt, tokensIn, tokensOut };
   } catch (err) {
     console.error(`[${agentName}] FAILED:`, err);
     return { data: null, durationMs: Date.now() - startedAt, tokensIn: 0, tokensOut: 0 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ─── Vision transcription of scanned pages ───────────────────────────────────
+// Sends the whole PDF as a base64 document block (Claude reads it page-by-page,
+// including OCR/vision on image-only pages) and asks for a faithful transcription
+// of the listed scanned pages. Returns the transcription text, or '' on any
+// failure so the caller can fall back to the safe "unverifiable" note.
+async function transcribeScannedPages(
+  pdfBuffer: Buffer,
+  label: string,
+  pageNums: number[],
+  pageCount: number
+): Promise<string> {
+  if (pageNums.length === 0) return '';
+  if (pdfBuffer.byteLength > VISION_MAX_PDF_BYTES || pageCount > VISION_MAX_PAGES) {
+    console.warn(`[Vision] Skipping transcription of ${label}: ${pdfBuffer.byteLength} bytes / ${pageCount} pages exceeds limits`);
+    return '';
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), VISION_TIMEOUT_MS);
+  try {
+    const list = pageNums.join(', ');
+    const prompt = `This PDF is the ${label}. Page(s) ${list} are scanned images (drawings, or signed/handwritten forms) with no machine-readable text layer. Transcribe ALL content on those page(s) into clear plain text: every field/parameter name, its value and units, and any handwritten notes or red engineer markups. Preserve every number exactly. Group your output under "Page N:" headers, one per transcribed page. If something is genuinely illegible, write [illegible] rather than guessing. Do not summarise, interpret, or add commentary — output only the transcription of those page(s).`;
+    const content: Anthropic.ContentBlockParam[] = [
+      { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: pdfBuffer.toString('base64') } },
+      { type: 'text', text: prompt },
+    ];
+    console.log(`[Vision] Transcribing ${label} pages ${list} (model: ${VISION_MODEL})...`);
+    const stream = client.messages.stream(
+      { model: VISION_MODEL, max_tokens: VISION_MAX_TOKENS, messages: [{ role: 'user', content }] },
+      { signal: controller.signal, timeout: VISION_TIMEOUT_MS + 15_000 }
+    );
+    const message = await stream.finalMessage();
+    const text = message.content
+      .filter((b): b is Anthropic.TextBlock => b.type === 'text')
+      .map(b => b.text)
+      .join('\n')
+      .trim();
+    console.log(`[Vision] ${label}: transcribed ${text.length} chars (stop=${message.stop_reason})`);
+    return text;
+  } catch (err) {
+    console.error(`[Vision] Transcription of ${label} FAILED (continuing with safe note):`, err);
+    return '';
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -264,29 +368,82 @@ export async function POST(request: NextRequest) {
 
   let specContent: string;
   let dataSheetContent: string;
+  let extractionNote = '';
   try {
     const [specBuffer, dataSheetBuffer] = await Promise.all([
       spec.arrayBuffer().then(b => Buffer.from(b)),
       dataSheet.arrayBuffer().then(b => Buffer.from(b)),
     ]);
-    [specContent, dataSheetContent] = await Promise.all([
-      extractTextFromPDF(specBuffer),
-      extractTextFromPDF(dataSheetBuffer),
+    const [specExtract, dataExtract] = await Promise.all([
+      extractPdfPages(specBuffer),
+      extractPdfPages(dataSheetBuffer),
     ]);
+    specContent = specExtract.text;
+    dataSheetContent = dataExtract.text;
+
+    // Per-page legibility. A fully image-only PDF is rejected; a *partially*
+    // scanned one (e.g. a data sheet whose appendix/drawing pages are scans)
+    // proceeds, but we attach a note so the agents treat the unreadable pages as
+    // unverified rather than reporting them as "not submitted".
+    const specAssess = assessExtraction(specExtract.pages);
+    const dataAssess = assessExtraction(dataExtract.pages);
+    if (specAssess.status === 'unreadable' || dataAssess.status === 'unreadable') {
+      const which = specAssess.status === 'unreadable' ? 'specification' : 'vendor data sheet';
+      return NextResponse.json(
+        { error: `The ${which} PDF has no machine-readable text — it appears to be scanned/image-only. Please upload a text-based PDF (or one with an OCR text layer).` },
+        { status: 422 }
+      );
+    }
+
+    // When the data sheet has scanned/handwritten pages, read them with a vision
+    // pass so the comparison sees their actual content. On success we prepend the
+    // transcription and switch to the transcription note; on any failure we keep
+    // the safe "submitted but not machine-verifiable" note so nothing breaks.
+    let dataNote: string;
+    if (dataAssess.status === 'partial') {
+      const transcription = await transcribeScannedPages(
+        dataSheetBuffer, 'vendor data sheet', dataAssess.unreadablePages, dataAssess.pageCount
+      );
+      if (transcription) {
+        // Prepend the transcription: the per-document char cap in
+        // buildSpecialistUserContent could otherwise truncate it away if the
+        // machine-readable text already fills the budget, and the note tells the
+        // model to trust it as authoritative — so it must never be the part cut.
+        const pagesList = dataAssess.unreadablePages.join(', ');
+        dataSheetContent = `=== VISION TRANSCRIPTION OF SCANNED PAGES (pages ${pagesList}) ===\n${transcription}\n\n=== MACHINE-READABLE DATA SHEET TEXT ===\n${dataSheetContent}`;
+        dataNote = buildTranscriptionNote('vendor data sheet', dataAssess.unreadablePages);
+      } else {
+        dataNote = buildExtractionNote('vendor data sheet', dataAssess);
+      }
+    } else {
+      dataNote = buildExtractionNote('vendor data sheet', dataAssess);
+    }
+    extractionNote = [
+      dataNote,
+      buildExtractionNote('specification extract', specAssess),
+    ].filter(Boolean).join('\n\n');
   } catch (err) {
     console.error('PDF extraction failed:', err);
     return NextResponse.json({ error: 'Could not read the uploaded PDFs. Please try again with valid PDF files.' }, { status: 422 });
   }
 
-  if (!specContent.trim() || !dataSheetContent.trim()) {
-    return NextResponse.json(
-      { error: 'Could not read text from one of the PDFs. Scanned/image-only PDFs are not supported — please upload text-based PDF files.' },
-      { status: 422 }
-    );
-  }
+  // Does the submittal already carry the PGESCO standard cover page? The marker is
+  // the PGESCo engineer header ("Power Generation Engineering and Services Company"),
+  // which appears on every PGESCO cover and never on the vendor's proprietary (Alfa)
+  // cover. CRITICAL: that designation is rendered as a stacked logo, so pdf-parse
+  // splits it across separate lines ("POWER GENERATION\nENGINEERING\nAND SERVICES
+  // COMPANY"); a space-literal regex therefore MISSED it and the backstop wrongly
+  // injected a "use the PGESCO cover" comment on Rev 1/Rev 2 that DO carry the cover.
+  // Fix: collapse whitespace before matching, and also accept the Egyptian Electricity
+  // Holding Company owner block, which extracts cleanly on the same cover page.
+  // Used to drop that comment when the cover is present and add it when it is absent.
+  const coverText = dataSheetContent.replace(/\s+/g, ' ');
+  const hasPgescoCover =
+    /power generation engineering (and|&) services/i.test(coverText) ||
+    /egyptian electricity holding company/i.test(coverText);
 
   const projectInfo = { projectName, contractNumber, ownerName, contractorName };
-  const { specBlock, contextBlock } = buildSpecialistUserContent(specContent, dataSheetContent, projectInfo);
+  const { specBlock, contextBlock } = buildSpecialistUserContent(specContent, dataSheetContent, projectInfo, extractionNote, submittalInfo.equipmentType);
 
   // The spec block is large and identical across every submittal reviewed
   // against this spec, so it carries the cache breakpoint. The per-submittal
@@ -301,7 +458,18 @@ export async function POST(request: NextRequest) {
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      const send = (event: ReviewStreamEvent) => controller.enqueue(encoder.encode(encodeSSE(event)));
+      // Guard every enqueue: once the client disconnects (its abort/timeout) or the
+      // route hits maxDuration, the controller is closed and enqueue throws
+      // ERR_INVALID_STATE. Stop emitting instead of crashing the handler.
+      let streamClosed = false;
+      const send = (event: ReviewStreamEvent) => {
+        if (streamClosed) return;
+        try {
+          controller.enqueue(encoder.encode(encodeSSE(event)));
+        } catch {
+          streamClosed = true;
+        }
+      };
 
       try {
         // ── Run all 4 specialist agents in parallel. Each agent emits an
@@ -352,27 +520,39 @@ export async function POST(request: NextRequest) {
           { name: 'Past Experience Agent', contributed: pastResult.contributed, reason: pastResult.no_contribution_reason },
         ];
 
-        // ── Senior Engineer synthesis (Sonnet) with one automatic retry ──────
+        // ── Senior Engineer synthesis (Sonnet), single streamed attempt ──────
         send({ type: 'senior_start' });
         const seniorUserMessage = buildSeniorEngineerUserMessage(
           { standards: standardsResult, pgesco: pgescoResult, spec: specResult, pastExperience: pastResult },
           projectInfo,
           submittalInfo,
-          previousRevision
+          previousRevision,
+          extractionNote
         );
 
-        let seniorCall = await callAgent<SeniorEngineerResult>(
-          SENIOR_ENGINEER_SYSTEM_PROMPT, seniorUserMessage, SENIOR_ENGINEER_TOOL, 'Senior Engineer', 8000, MODEL
+        // Single streamed attempt with a generous budget. A blind retry on
+        // timeout only re-incurred the same long generation from scratch and
+        // pushed the route past its 300s ceiling, so on failure we fall straight
+        // back to the deterministic builder instead.
+        const seniorCall = await callAgent<SeniorEngineerResult>(
+          SENIOR_ENGINEER_SYSTEM_PROMPT, seniorUserMessage, SENIOR_ENGINEER_TOOL, 'Senior Engineer', SENIOR_MAX_TOKENS, MODEL, SENIOR_TIMEOUT_MS
         );
-        if (!seniorCall.data) {
-          console.log('[Senior Engineer] First attempt failed, retrying...');
-          seniorCall = await callAgent<SeniorEngineerResult>(
-            SENIOR_ENGINEER_SYSTEM_PROMPT, seniorUserMessage, SENIOR_ENGINEER_TOOL, 'Senior Engineer (retry)', 8000, MODEL
-          );
-        }
 
-        const seniorResult = seniorCall.data ?? buildFallbackSeniorEngineer(standardsResult, pgescoResult, specResult, pastResult, projectInfo, submittalInfo);
+        const seniorResult = sanitizeSeniorSeverities(
+          seniorCall.data ?? buildFallbackSeniorEngineer(standardsResult, pgescoResult, specResult, pastResult, projectInfo, submittalInfo),
+          { hasPgescoCover }
+        );
         const seniorMeta: AgentMeta = { durationMs: seniorCall.durationMs, tokensIn: seniorCall.tokensIn, tokensOut: seniorCall.tokensOut };
+
+        // Equipment-type mismatch notice: when the selected type doesn't match the
+        // uploaded spec/data sheet, the Spec + Past-Experience agents deliberately
+        // stand down — surface a clear "check the equipment type" banner so the
+        // engineer fixes the label rather than wondering why two agents are blank.
+        if (specResult.equipment_type_matches === false) {
+          const detected = specResult.detected_equipment_type?.trim();
+          const entered = submittalInfo.equipmentType || 'the selected type';
+          seniorResult.equipment_notice = `Check the equipment type: this submittal is registered as "${entered}", but the uploaded specification and data sheet appear to be for ${detected || 'a different equipment type'}. The specification-compliance and past-experience checks were skipped because of this mismatch — correct the equipment type and re-run for a full review.`;
+        }
 
         // Identical payload shape to the old JSON response — the client builds
         // the same Revision from it, so all storage code is unchanged. The added
@@ -390,7 +570,8 @@ export async function POST(request: NextRequest) {
         const message = error instanceof Error ? error.message : 'An unexpected error occurred';
         send({ type: 'error', message });
       } finally {
-        controller.close();
+        streamClosed = true;
+        try { controller.close(); } catch { /* already closed by an upstream abort */ }
       }
     },
   });

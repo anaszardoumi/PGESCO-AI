@@ -1,4 +1,4 @@
-import { Project, Submittal, Revision, EquipmentType, EQUIPMENT_TYPES } from './types';
+import { Project, Submittal, Revision, StatusOverride, EquipmentType, EQUIPMENT_TYPES } from './types';
 
 // Project/submittal/revision metadata lives in localStorage (small JSON). The
 // PDF bytes live in IndexedDB (lib/fileStore.ts). v2 introduced the
@@ -77,6 +77,33 @@ export function addRevision(project: Project, submittalId: string, revision: Rev
   const submittals = project.submittals.map(s =>
     s.id === submittalId ? { ...s, revisions: [...s.revisions, revision] } : s
   );
+  return { ...project, submittals };
+}
+
+/**
+ * Set (or clear, when `override` is null) the human status-code override on a
+ * single revision. The AI result is left untouched. Returns the updated project.
+ */
+export function setRevisionOverride(
+  project: Project,
+  submittalId: string,
+  revisionId: string,
+  override: StatusOverride | null,
+): Project {
+  const submittals = project.submittals.map(s => {
+    if (s.id !== submittalId) return s;
+    const revisions = s.revisions.map(r => {
+      if (r.id !== revisionId) return r;
+      if (override === null) {
+        // Drop the override field entirely (revert to the AI decision).
+        const { override: _omit, ...rest } = r;
+        void _omit;
+        return rest;
+      }
+      return { ...r, override };
+    });
+    return { ...s, revisions };
+  });
   return { ...project, submittals };
 }
 

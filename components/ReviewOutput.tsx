@@ -1,7 +1,8 @@
 'use client';
 
 import { useRef } from 'react';
-import { SeniorEngineerResult, FormalComment, CommentResolution } from '@/lib/types';
+import { SeniorEngineerResult, FormalComment, CommentResolution, StatusOverride } from '@/lib/types';
+import { getStatusMeta } from '@/lib/statusCodes';
 
 interface ReviewOutputProps {
   result: SeniorEngineerResult;
@@ -12,7 +13,15 @@ interface ReviewOutputProps {
   /** When rendered inside the pipeline's Senior Engineer row, the row supplies the
    *  title, so we drop the standalone "Formal engineering review" header. */
   embedded?: boolean;
+  /** Human override of the AI status code, when one exists. */
+  override?: StatusOverride;
+  /** Opens the override modal. When omitted, the override button is hidden. */
+  onOverride?: () => void;
 }
+
+const OVERRIDE_HEX = { c: '#8A5E22', bg: '#FBF6EB', bd: '#E6D4AC' };
+const fmtDate = (iso: string) =>
+  new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 
 const STATUS_HEX: Record<string, { c: string; bg: string; bd: string }> = {
   '1': { c: '#2E7D52', bg: '#F0F4F0', bd: '#CFE0D3' },
@@ -21,7 +30,6 @@ const STATUS_HEX: Record<string, { c: string; bg: string; bd: string }> = {
   '4': { c: '#6B6A62', bg: '#F2F1EC', bd: '#DFDED7' },
 };
 const SEV_HEX: Record<string, string> = { Critical: '#9F3E33', Major: '#A9742A', Minor: '#3E6FA8' };
-const CAT_HEX: Record<string, string> = { Completeness: '#6D5BA8', Procedural: '#B5683C', Technical: '#2C7A86' };
 
 function resolutionColor(status: CommentResolution['status']): string {
   if (status === 'Resolved') return '#2E7D52';
@@ -29,42 +37,67 @@ function resolutionColor(status: CommentResolution['status']): string {
   return '#9F3E33';
 }
 
+// Canonical PGESCO comment-sheet section order. Comments are grouped under these
+// headings (like the real review sheet); unknown sections fall in after these,
+// in first-appearance order. Matching is case-insensitive and treats "&"/"and"
+// and "/" spacing as equivalent.
+const SECTION_ORDER = [
+  'Scope', 'Exclusion / Clarification', 'Material List', 'Tests & Inspections',
+  'Design Data', 'Documentation', 'General', 'Procedural', 'Completeness', 'Technical',
+];
+const normSection = (s: string) => s.toLowerCase().replace(/&/g, 'and').replace(/\s*\/\s*/g, ' / ').replace(/\s+/g, ' ').trim();
+const sectionRank = (s: string) => {
+  const n = normSection(s);
+  const i = SECTION_ORDER.findIndex(o => normSection(o) === n);
+  return i === -1 ? SECTION_ORDER.length : i;
+};
+const sectionOf = (c: FormalComment) => (c.section?.trim() || c.category);
+const sevRank = (s: string) => (s === 'Critical' ? 0 : s === 'Major' ? 1 : 2);
+
+/** Group comments by section in canonical order; within a section, by severity. */
+function groupBySection(comments: FormalComment[]): { section: string; items: FormalComment[] }[] {
+  const groups = new Map<string, FormalComment[]>();
+  for (const c of comments) {
+    const key = sectionOf(c);
+    (groups.get(key) ?? groups.set(key, []).get(key)!).push(c);
+  }
+  return Array.from(groups.entries())
+    .sort((a, b) => sectionRank(a[0]) - sectionRank(b[0]))
+    .map(([section, items]) => ({ section, items: items.sort((x, y) => sevRank(x.severity) - sevRank(y.severity)) }));
+}
+
 function CommentItem({ comment }: { comment: FormalComment }) {
   const sev = SEV_HEX[comment.severity] ?? '#6B6A62';
-  const cat = CAT_HEX[comment.category] ?? '#6B6A62';
   return (
-    <div className="px-5 py-4">
-      <div className="flex items-center justify-between gap-3 mb-2.5">
-        <div className="flex items-center gap-3">
-          <span className="font-mono text-[12px] text-ink-ghost">{String(comment.comment_number).padStart(2, '0')}</span>
-          <span className="text-[12px] font-medium" style={{ color: cat }}>{comment.category}</span>
-          <span className="flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full" style={{ background: sev }} />
-            <span className="text-[12px] font-medium" style={{ color: sev }}>{comment.severity}</span>
-          </span>
-        </div>
-        <span className="text-[11.5px] text-ink-faint truncate">{comment.location}</span>
+    <div className="flex items-start gap-3 px-5 py-2.5">
+      <span className="font-mono text-[11.5px] text-ink-ghost mt-[2px] w-5 flex-shrink-0 text-right">{String(comment.comment_number).padStart(2, '0')}</span>
+      <span className="w-1.5 h-1.5 rounded-full mt-[7px] flex-shrink-0" style={{ background: sev }} title={comment.severity} />
+      <div className="min-w-0 flex-1">
+        <p className="text-[13px] text-ink-soft leading-snug">{comment.comment_text}</p>
+        {(comment.reference || comment.location) && (
+          <p className="font-mono text-[11px] text-ink-faint mt-1 leading-snug">
+            {[comment.reference, comment.location].filter(Boolean).join('  ·  ')}
+          </p>
+        )}
       </div>
-      <p className="text-[13px] text-ink-soft leading-relaxed">{comment.comment_text}</p>
-      <div className="flex items-start gap-2.5 mt-2.5">
-        <span className="text-[11px] font-semibold text-accent mt-[2px] flex-shrink-0">Action</span>
-        <p className="flex-1 text-[12.5px] text-ink-muted leading-relaxed">{comment.action_required}</p>
-      </div>
+      <span className="text-[11px] font-medium flex-shrink-0 mt-[1px]" style={{ color: sev }}>{comment.severity}</span>
     </div>
   );
 }
 
-export default function ReviewOutput({ result, projectName, contractNumber, dataSheetName, responsibleEngineer, embedded = false }: ReviewOutputProps) {
+export default function ReviewOutput({ result, projectName, contractNumber, dataSheetName, responsibleEngineer, embedded = false, override, onOverride }: ReviewOutputProps) {
   const outputRef = useRef<HTMLDivElement>(null);
-  const st = STATUS_HEX[result.status_code] ?? STATUS_HEX['4'];
+  // Effective code = human override (if any) over the AI verdict. The banner shows
+  // the effective decision; the AI's original is kept visible for the audit trail.
+  const effectiveCode = override?.status_code ?? result.status_code;
+  const effectiveText = override ? getStatusMeta(effectiveCode).text : result.status_code_text;
+  const st = STATUS_HEX[effectiveCode] ?? STATUS_HEX['4'];
+  const aiSt = STATUS_HEX[result.status_code] ?? STATUS_HEX['4'];
   const today = new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
   const rc = result.revision_comparison;
   const f = result.total_findings;
 
-  const ordered = [...result.formal_comments].sort((a, b) => {
-    const rank = (s: string) => (s === 'Critical' ? 0 : s === 'Major' ? 1 : 2);
-    return rank(a.severity) - rank(b.severity);
-  });
+  const grouped = groupBySection(result.formal_comments);
 
   // Generates a proper, paginated, text-based PDF (selectable text, small file
   // size, clean page breaks) — not a screenshot of the DOM.
@@ -140,21 +173,35 @@ export default function ReviewOutput({ result, projectName, contractNumber, data
     // ── Status banner ─────────────────────────────────────────────────────
     setDraw([230, 229, 223]); doc.setLineWidth(0.3);
     doc.rect(margin, y, contentW, 14);
-    setFill(statusRGB(result.status_code));
+    setFill(statusRGB(effectiveCode));
     doc.rect(margin, y, 1.5, 14, 'F');
-    setText(statusRGB(result.status_code));
+    setText(statusRGB(effectiveCode));
     doc.setFont('courier', 'bold');
     doc.setFontSize(13);
-    doc.text(`CODE ${result.status_code}`, margin + 5, y + 9);
+    doc.text(`CODE ${effectiveCode}`, margin + 5, y + 9);
     setText(INKC);
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(11);
-    doc.text(result.status_code_text, margin + 32, y + 9);
+    doc.text(effectiveText, margin + 32, y + 9);
     doc.setFont('courier', 'normal');
     doc.setFontSize(8);
     setText(GRAY);
     doc.text(`${f.critical} Critical   ${f.major} Major   ${f.minor} Minor`, pageW - margin - 4, y + 9, { align: 'right' });
     y += 20;
+
+    // ── Engineer override notice ──────────────────────────────────────────
+    if (override) {
+      const AMBER: RGB = [138, 94, 34];
+      setDraw([230, 212, 172]); doc.setLineWidth(0.3);
+      setFill([251, 246, 235]);
+      doc.rect(margin, y, contentW, 7, 'FD');
+      doc.setFont('helvetica', 'bold'); doc.setFontSize(8.5); setText(AMBER);
+      doc.text('ENGINEER OVERRIDE', margin + 4, y + 4.7);
+      doc.setFont('courier', 'normal'); doc.setFontSize(8); setText(GRAY);
+      doc.text(`AI: Code ${override.original_status_code}  →  Code ${effectiveCode}   ·   ${fmtDate(override.overridden_at)}`, pageW - margin - 4, y + 4.7, { align: 'right' });
+      y += 11;
+      paragraph(`Reason for override: ${override.reason}`, 9.5, INKC, 'normal', 4);
+    }
 
     // ── Document information grid ──────────────────────────────────────────
     const info: [string, string][] = [
@@ -223,46 +270,51 @@ export default function ReviewOutput({ result, projectName, contractNumber, data
       }
     }
 
-    // ── Formal comments (Critical → Major → Minor) ─────────────────────────
+    // ── Formal comments — grouped by section, terse one-liners ─────────────
     heading(`Formal Engineering Comments (${result.formal_comments.length})`);
     if (result.formal_comments.length === 0) {
       paragraph('No comments issued. The submitted document is fully compliant with all applicable requirements.', 10, [46, 125, 82], 'normal', 4);
     } else {
-      for (const c of ordered) {
-        ensureSpace(22);
-        doc.setFont('courier', 'bold');
-        doc.setFontSize(9.5);
+      const indent = margin + 7;
+      for (const { section, items } of grouped) {
+        ensureSpace(10);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8.5);
         setText(NAVY);
-        doc.text(`${String(c.comment_number).padStart(2, '0')}`, margin, y);
-        doc.setFont('helvetica', 'bold');
-        doc.text(`  ${c.category}`, margin + 6, y);
-        setText(sevRGB(c.severity));
-        doc.text(c.severity, margin + contentW, y, { align: 'right' });
-        y += 4.5;
-        if (c.location) {
-          doc.setFont('helvetica', 'italic');
-          doc.setFontSize(7.5);
-          setText(GRAY);
-          for (const l of doc.splitTextToSize(`Location: ${c.location}`, contentW)) {
-            ensureSpace(3.4);
-            doc.text(l, margin, y);
-            y += 3.4;
-          }
-          y += 1;
+        // Clamp + right-align the count so a long custom section name wraps in the
+        // exported PDF instead of overrunning the margin.
+        doc.setFont('courier', 'normal'); doc.setFontSize(8); setText(GRAY);
+        doc.text(String(items.length), margin + contentW, y, { align: 'right' });
+        doc.setFont('helvetica', 'bold'); doc.setFontSize(8.5); setText(NAVY);
+        for (const l of doc.splitTextToSize(section.toUpperCase(), contentW - 10)) {
+          doc.text(l, margin, y);
+          y += 4.2;
         }
-        paragraph(c.comment_text, 9.5, INKC, 'normal', 1.5);
-        ensureSpace(4);
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(7.5);
-        setText(ACCENT);
-        doc.text('Action required', margin, y);
-        y += 3.6;
-        paragraph(c.action_required, 9, NAVY, 'normal', 4);
-        setDraw([236, 235, 228]);
-        doc.setLineWidth(0.2);
-        ensureSpace(2);
-        doc.line(margin, y, margin + contentW, y);
-        y += 4;
+        y += 1;
+        for (const c of items) {
+          ensureSpace(9);
+          doc.setFont('courier', 'bold'); doc.setFontSize(9); setText(NAVY);
+          doc.text(String(c.comment_number).padStart(2, '0'), margin, y);
+          doc.setFont('helvetica', 'bold'); doc.setFontSize(8); setText(sevRGB(c.severity));
+          doc.text(c.severity, margin + contentW, y, { align: 'right' });
+          doc.setFont('helvetica', 'normal'); doc.setFontSize(9.5); setText(INKC);
+          for (const l of doc.splitTextToSize(c.comment_text, contentW - 7 - 16)) {
+            ensureSpace(4.2);
+            doc.text(l, indent, y);
+            y += 4.2;
+          }
+          const ref = [c.reference, c.location].filter(Boolean).join('   ·   ');
+          if (ref) {
+            doc.setFont('courier', 'normal'); doc.setFontSize(7.5); setText(GRAY);
+            for (const l of doc.splitTextToSize(ref, contentW - 7)) {
+              ensureSpace(3.3);
+              doc.text(l, indent, y);
+              y += 3.3;
+            }
+          }
+          y += 2.5;
+        }
+        y += 1.5;
       }
     }
 
@@ -294,42 +346,89 @@ export default function ReviewOutput({ result, projectName, contractNumber, data
   return (
     <div>
       {/* Toolbar */}
-      <div className={`flex items-center mb-4 ${embedded ? 'justify-end' : 'justify-between'}`}>
+      <div className={`flex items-center mb-4 gap-3 ${embedded ? 'justify-end' : 'justify-between'}`}>
         {!embedded && <h2 className="text-[16px] font-semibold text-ink">Formal engineering review</h2>}
-        <button onClick={handleDownload} className="inline-flex items-center gap-2 rounded-md bg-navy-700 px-3.5 py-2 text-[13px] font-medium text-white hover:bg-navy transition-colors">
-          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.7} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
-          Download review
-        </button>
+        <div className="flex items-center gap-2.5">
+          {onOverride && (
+            <button onClick={onOverride} className="inline-flex items-center gap-2 rounded-md border border-hairline bg-panel px-3.5 py-2 text-[13px] font-medium text-ink-soft hover:bg-line/40 transition-colors">
+              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.7} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
+              {override ? 'Edit override' : 'Override status'}
+            </button>
+          )}
+          <button onClick={handleDownload} className="inline-flex items-center gap-2 rounded-md bg-navy-700 px-3.5 py-2 text-[13px] font-medium text-white hover:bg-navy transition-colors">
+            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.7} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
+            Download review
+          </button>
+        </div>
       </div>
 
       <div ref={outputRef} className="space-y-4">
+        {/* Equipment-type mismatch notice */}
+        {result.equipment_notice && (
+          <div className="flex items-start gap-3 rounded-lg border px-5 py-4" style={{ borderColor: '#E6D4AC', background: '#FBF6EB' }}>
+            <svg className="w-5 h-5 flex-shrink-0 mt-[1px]" fill="none" stroke="#A9742A" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M12 9v3.75m0 3.75h.008M10.34 3.94l-7.1 12.3A1.5 1.5 0 004.54 18.5h14.92a1.5 1.5 0 001.3-2.26l-7.1-12.3a1.5 1.5 0 00-2.6 0z" /></svg>
+            <div>
+              <p className="text-[12.5px] font-semibold" style={{ color: '#8A5E22' }}>Check the equipment type</p>
+              <p className="text-[12.5px] mt-0.5 leading-relaxed" style={{ color: '#7A5A2A' }}>{result.equipment_notice}</p>
+            </div>
+          </div>
+        )}
+
         {/* Status banner */}
         <div className="bg-panel rounded-lg border border-hairline overflow-hidden flex items-stretch">
           <div className="w-1 flex-shrink-0" style={{ background: st.c }} />
           <div className="flex-1 flex items-center justify-between gap-4 px-6 py-5 flex-wrap">
             <div className="flex items-center gap-5">
               <div className="w-16 h-[58px] rounded-md flex flex-col items-center justify-center flex-shrink-0" style={{ border: `1.5px solid ${st.bd}`, background: st.bg }}>
-                <span className="font-mono text-[26px] font-semibold leading-none" style={{ color: st.c }}>{String(result.status_code).padStart(2, '0')}</span>
+                <span className="font-mono text-[26px] font-semibold leading-none" style={{ color: st.c }}>{String(effectiveCode).padStart(2, '0')}</span>
                 <span className="text-[9px] font-medium tracking-wide mt-0.5" style={{ color: st.c, opacity: 0.8 }}>CODE</span>
               </div>
               <div>
-                <p className="text-[18px] font-semibold text-ink">{result.status_code_text}</p>
-                <div className="flex items-center gap-4 mt-2">
-                  {([['Critical', f.critical, '#9F3E33'], ['Major', f.major, '#A9742A'], ['Minor', f.minor, '#3E6FA8']] as [string, number, string][]).map(([label, n, c]) => (
-                    <span key={label} className="flex items-center gap-1.5">
-                      <span className="w-1.5 h-1.5 rounded-full" style={{ background: n > 0 ? c : '#CBCAC2' }} />
-                      <span className="text-[12px]" style={{ color: n > 0 ? '#5A5952' : '#A8A79E' }}><span className="font-mono">{n}</span> {label}</span>
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <p className="text-[18px] font-semibold text-ink">{effectiveText}</p>
+                  {override && (
+                    <span className="inline-flex items-center gap-1.5 rounded-md border px-2 py-[2px] text-[10.5px] font-medium" style={{ borderColor: OVERRIDE_HEX.bd, background: OVERRIDE_HEX.bg, color: OVERRIDE_HEX.c }}>
+                      <span className="w-1.5 h-1.5 rounded-full" style={{ background: OVERRIDE_HEX.c }} />
+                      Engineer override
                     </span>
-                  ))}
+                  )}
                 </div>
+                {override ? (
+                  <p className="text-[12px] text-ink-faint mt-1.5">
+                    AI assigned <span className="font-medium line-through" style={{ color: aiSt.c }}>Code {result.status_code}</span> · manually set to Code {effectiveCode}
+                  </p>
+                ) : (
+                  <div className="flex items-center gap-4 mt-2">
+                    {([['Critical', f.critical, '#9F3E33'], ['Major', f.major, '#A9742A'], ['Minor', f.minor, '#3E6FA8']] as [string, number, string][]).map(([label, n, c]) => (
+                      <span key={label} className="flex items-center gap-1.5">
+                        <span className="w-1.5 h-1.5 rounded-full" style={{ background: n > 0 ? c : '#CBCAC2' }} />
+                        <span className="text-[12px]" style={{ color: n > 0 ? '#5A5952' : '#A8A79E' }}><span className="font-mono">{n}</span> {label}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
             <div className="text-right">
-              <p className="text-[11.5px] text-ink-faint">Issued {today}</p>
-              <p className="text-[11.5px] text-ink-ghost mt-0.5">PGESCO·AI review system</p>
+              <p className="text-[11.5px] text-ink-faint">{override ? `Overridden ${fmtDate(override.overridden_at)}` : `Issued ${today}`}</p>
+              <p className="text-[11.5px] text-ink-ghost mt-0.5">{override ? 'Engineer override' : 'PGESCO·AI review system'}</p>
             </div>
           </div>
         </div>
+
+        {/* Engineer override reason */}
+        {override && (
+          <div className="rounded-lg border overflow-hidden flex items-stretch" style={{ borderColor: OVERRIDE_HEX.bd, background: OVERRIDE_HEX.bg }}>
+            <div className="w-1 flex-shrink-0" style={{ background: OVERRIDE_HEX.c }} />
+            <div className="flex-1 px-6 py-4">
+              <div className="flex items-center gap-2.5 mb-1.5">
+                <svg className="w-4 h-4 flex-shrink-0" fill="none" stroke={OVERRIDE_HEX.c} viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.7} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
+                <span className="text-[13px] font-semibold" style={{ color: OVERRIDE_HEX.c }}>Reason for override</span>
+              </div>
+              <p className="text-[13px] leading-relaxed" style={{ color: '#6B5A2A' }}>{override.reason}</p>
+            </div>
+          </div>
+        )}
 
         {/* Document info */}
         <div className="bg-panel rounded-lg border border-hairline overflow-hidden">
@@ -395,19 +494,29 @@ export default function ReviewOutput({ result, projectName, contractNumber, data
             </div>
           ) : (
             <div className="divide-y divide-line">
-              {ordered.map(c => <CommentItem key={c.comment_number} comment={c} />)}
+              {grouped.map(({ section, items }) => (
+                <div key={section}>
+                  <div className="flex items-center justify-between gap-3 px-5 py-2 bg-paper/60 border-b border-line/70">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-faint">{section}</span>
+                    <span className="font-mono text-[11px] text-ink-ghost">{items.length}</span>
+                  </div>
+                  <div className="divide-y divide-line/70">
+                    {items.map(c => <CommentItem key={c.comment_number} comment={c} />)}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </div>
 
-        {/* Status justification */}
+        {/* Status justification — always the AI's reasoning for its own code */}
         <div className="bg-panel rounded-lg border border-hairline overflow-hidden flex items-stretch">
-          <div className="w-1 flex-shrink-0" style={{ background: st.c }} />
+          <div className="w-1 flex-shrink-0" style={{ background: aiSt.c }} />
           <div className="flex-1 px-6 py-5">
             <div className="flex items-center gap-2.5 mb-2.5">
-              <span className="font-mono text-[12px] font-medium" style={{ color: st.c }}>Code {result.status_code}</span>
+              <span className="font-mono text-[12px] font-medium" style={{ color: aiSt.c }}>Code {result.status_code}</span>
               <span className="w-[3px] h-[3px] rounded-full bg-ink-ghost" />
-              <span className="text-[13px] font-semibold text-ink-soft">Status justification</span>
+              <span className="text-[13px] font-semibold text-ink-soft">{override ? 'AI status justification' : 'Status justification'}</span>
             </div>
             <p className="text-[13px] text-ink-soft leading-relaxed">{result.status_code_justification}</p>
           </div>

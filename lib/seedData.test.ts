@@ -100,6 +100,21 @@ describe('buildDemoProjects', () => {
           expect(['1', '2', '3', '4']).toContain(r.result.seniorEngineerResult.status_code);
   });
 
+  // Guards the on-screen status rule: Critical => Code 3; else any open comment =>
+  // Code 2; else Code 1. (A Code 3 with zero Critical findings previously slipped
+  // through and rendered a self-contradictory justification.)
+  it('every revision status code is consistent with its severity counts', () => {
+    for (const p of projects)
+      for (const s of p.submittals)
+        for (const r of s.revisions) {
+          const sr = r.result.seniorEngineerResult;
+          if (sr.status_code === '4') continue;
+          const { critical, major, minor } = sr.total_findings;
+          const expected = critical > 0 ? '3' : (major + minor > 0 ? '2' : '1');
+          expect(sr.status_code).toBe(expected);
+        }
+  });
+
   it('seeds four per-agent reports + senior meta on every reviewed revision', () => {
     for (const p of projects)
       for (const s of p.submittals)

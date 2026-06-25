@@ -34,12 +34,26 @@ export function latestRevision(submittal: Submittal): Revision | null {
 }
 
 /**
- * A submittal's current status code, derived from its latest revision.
- * Returns null when nothing has been submitted yet.
+ * A revision's effective status code: a human override takes precedence over the
+ * AI's verdict. Use this everywhere a status is displayed so an override
+ * propagates consistently (pills, cards, history, analytics).
+ */
+export function effectiveStatusCode(revision: Revision): string {
+  return revision.override?.status_code ?? revision.result.seniorEngineerResult.status_code;
+}
+
+/** True when an engineer has manually overridden this revision's AI status code. */
+export function isOverridden(revision: Revision): boolean {
+  return revision.override != null;
+}
+
+/**
+ * A submittal's current status code, derived from its latest revision (honouring
+ * any engineer override). Returns null when nothing has been submitted yet.
  */
 export function submittalStatusCode(submittal: Submittal): string | null {
   const rev = latestRevision(submittal);
-  return rev ? rev.result.seniorEngineerResult.status_code : null;
+  return rev ? effectiveStatusCode(rev) : null;
 }
 
 /** True once the submittal has reached Code 1 (fully approved). */
